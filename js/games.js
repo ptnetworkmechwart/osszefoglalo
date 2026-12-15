@@ -1,11 +1,4 @@
-// Interaktív, mobilra optimalizált minijáték-motorok:
-// 1. sorter (3-kosaras árkád válogató)
-// 2. duel (gyors párbaj)
-// 3. header_builder (interaktív TCP/UDP fejléc-építő)
-// 4. match_pairs (kétoszlopos villámpárosító)
-// 5. sequence (protokoll-lépés sorbarendező)
-// 6. quiz (kvíz / Boss harc / 25 kérdéses dolgozat-szimulátor)
-
+// Interaktív, mobilra optimalizált minijáték-motorok (minimalista iOS stílus, 0 emoji)
 (function () {
   function shuffle(arr) {
     const a = arr.slice();
@@ -28,7 +21,6 @@
     try { if (navigator.vibrate) navigator.vibrate(pattern); } catch {}
   }
 
-  // Segédfüggvény vizuális diagramokhoz a tanulókártyákon
   window.renderStudyDiagram = function (diagramKey) {
     if (diagramKey === "tcp_header") {
       return `
@@ -51,7 +43,7 @@
     if (diagramKey === "udp_header") {
       return `
         <div class="diagram-box">
-          <div class="diag-title">UDP Fejléc — 8 bájt (64 bit), csak 4 mező!</div>
+          <div class="diag-title">UDP Fejléc — 8 bájt (64 bit), 4 mező</div>
           <div class="hdr-grid">
             <div class="hdr-row"><div class="hdr-cell c-orange" style="flex:16">Forrásport (16)</div><div class="hdr-cell c-orange" style="flex:16">Célport (16)</div></div>
             <div class="hdr-row"><div class="hdr-cell c-amber" style="flex:16">Hossz / Length (16)</div><div class="hdr-cell c-cyan" style="flex:16">Checksum (16)</div></div>
@@ -64,11 +56,11 @@
           <div class="diag-title">OSI felső 3 réteg = TCP/IP Alkalmazási réteg</div>
           <div class="osi-compare">
             <div class="osi-col">
-              <div class="osi-box c-blue">7. Alkalmazási (HTTP, DNS, SMTP…)</div>
+              <div class="osi-box c-blue">7. Alkalmazási (HTTP, DNS, SMTP)</div>
               <div class="osi-box c-purple">6. Megjelenítési (Formázás, Tömörítés, Titkosítás)</div>
               <div class="osi-box c-green">5. Viszony (Dialógusok, Munkamenet)</div>
             </div>
-            <div class="osi-arrow">⟹</div>
+            <div class="osi-arrow">&rarr;</div>
             <div class="osi-col tcpip-col">
               <div class="osi-box c-amber tall">TCP/IP<br><b>Alkalmazási réteg</b></div>
             </div>
@@ -102,10 +94,8 @@
     return "";
   };
 
-  // Fő játékindító függvény
   window.GameEngine = {
     runRound(container, round, callbacks) {
-      // callbacks: { onAnswer(isCorrect, pointsDelta), onComplete(roundResult) }
       switch (round.type) {
         case "sorter":
           return this._runClassifier(container, round, round.buckets, callbacks);
@@ -124,9 +114,6 @@
       }
     },
 
-    // =========================================================================
-    // 1 & 2. SORTER / DUEL (Kártya-válogató & Villámpárbaj)
-    // =========================================================================
     _runClassifier(container, round, options, callbacks) {
       const items = shuffle(round.items);
       let idx = 0;
@@ -148,14 +135,14 @@
           <div class="game-shell">
             <div class="game-meta-row">
               <span class="game-pill">${esc(round.title)}</span>
+              ${combo >= 2 ? `<span class="combo-pill">${combo}x sorozat</span>` : ""}
               <span class="game-counter">${idx + 1} / ${items.length}</span>
-              ${combo >= 2 ? `<span class="combo-pill">🔥 ${combo}× kombó</span>` : ""}
             </div>
             <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
             <p class="game-instruction">${esc(round.instruction)}</p>
 
             <div class="arcade-card" id="arcadeCard">
-              <div class="arcade-card-num">#${idx + 1}</div>
+              <div class="arcade-card-num">${idx + 1}. kártya</div>
               <div class="arcade-card-text">${esc(item.text)}</div>
             </div>
 
@@ -163,8 +150,7 @@
 
             <div class="bucket-grid cols-${options.length}">
               ${options.map((b) => `
-                <button class="bucket-btn" data-id="${esc(b.id)}" style="--bcol:${b.color}">
-                  <span class="bucket-icon">${b.icon || ""}</span>
+                <button class="bucket-btn" data-id="${esc(b.id)}">
                   <span class="bucket-label">${esc(b.label)}</span>
                 </button>`).join("")}
             </div>
@@ -185,15 +171,15 @@
               const gain = 10 + Math.min(combo - 1, 4) * 2;
               correct++;
               points += gain;
-              vibrate(25);
+              vibrate(20);
               btn.classList.add("is-correct");
               cardEl.classList.add("flash-ok");
-              fb.innerHTML = `<div class="fb-banner ok">✅ Helyes! +${gain} XP — ${esc(item.explain)}</div>`;
+              fb.innerHTML = `<div class="fb-banner ok">Helyes (+${gain} pont) — ${esc(item.explain)}</div>`;
               callbacks.onAnswer(true, gain);
-              setTimeout(() => { idx++; locked = false; render(); }, 950);
+              setTimeout(() => { idx++; locked = false; render(); }, 900);
             } else {
               combo = 0;
-              vibrate([40, 40, 40]);
+              vibrate([35, 35]);
               btn.classList.add("is-wrong");
               const okBtn = container.querySelector(`.bucket-btn[data-id="${item.answer}"]`);
               if (okBtn) okBtn.classList.add("is-correct");
@@ -202,9 +188,9 @@
               callbacks.onAnswer(false, 0);
               fb.innerHTML = `
                 <div class="fb-banner err">
-                  <div>❌ Helyes válasz: <b>${esc(rightOpt ? rightOpt.label : item.answer)}</b></div>
+                  <div>Helyes válasz: <b>${esc(rightOpt ? rightOpt.label : item.answer)}</b></div>
                   <div class="fb-exp">${esc(item.explain)}</div>
-                  <button class="btn-next-inline" id="nextCardBtn">Tovább →</button>
+                  <button class="btn-next-inline" id="nextCardBtn">Tovább</button>
                 </div>`;
               container.querySelector("#nextCardBtn").addEventListener("click", () => {
                 idx++;
@@ -219,19 +205,15 @@
       render();
     },
 
-    // =========================================================================
-    // 3. HEADER BUILDER (TCP 20 B / UDP 8 B Fejléc-Építő)
-    // =========================================================================
     _runHeaderBuilder(container, round, callbacks) {
       const slots = round.slots;
       const pool = shuffle(slots.map((s) => ({ ...s })));
       let currentIdx = 0;
       let builtBits = 0;
-      let correct = 0;
       let totalTries = 0;
       let points = 0;
       const placedIds = new Set();
-      let hintMsg = "Koppints alul arra a mezőre, amelyik a villogó helyre kerül!";
+      let hintMsg = "Koppints alul arra a mezőre, amelyik a kijelölt helyre tartozik.";
 
       const rowsMap = new Map();
       slots.forEach((s) => {
@@ -293,23 +275,22 @@
             if (id === target.id) {
               placedIds.add(id);
               builtBits += target.bits;
-              correct++;
               points += 12;
               currentIdx++;
-              hintMsg = `✅ Szuper! Beillesztve: ${target.label} (${target.bits} bit). Jöhet a következő!`;
-              vibrate(25);
+              hintMsg = `Beillesztve: ${target.label} (${target.bits} bit). Válaszd a következő mezőt.`;
+              vibrate(20);
               callbacks.onAnswer(true, 12);
               render();
             } else {
-              vibrate([40, 40]);
+              vibrate([35, 35]);
               btn.classList.add("shake-err");
               const hintEl = container.querySelector("#hbHint");
               if (hintEl) {
                 hintEl.className = "hb-hint is-err";
-                hintEl.textContent = `❌ Nem ez! A villogó helyre a(z) ${target.row}. sor ${target.bits} bites mezője kell!`;
+                hintEl.textContent = `Nem egyezik. A kijelölt helyre a ${target.row}. sor ${target.bits} bites mezője kerül.`;
               }
               callbacks.onAnswer(false, 0);
-              setTimeout(() => btn.classList.remove("shake-err"), 450);
+              setTimeout(() => btn.classList.remove("shake-err"), 400);
             }
           });
         });
@@ -318,9 +299,6 @@
       render();
     },
 
-    // =========================================================================
-    // 4. MATCH PAIRS (Kétoszlopos Villámpárosító)
-    // =========================================================================
     _runMatchPairs(container, round, callbacks) {
       const pairs = round.pairs.map((p, i) => ({ id: i, left: p.left, right: p.right }));
       const leftList = shuffle(pairs);
@@ -383,7 +361,7 @@
               if (selLeft === selRight) {
                 matched.add(selLeft);
                 points += 12;
-                vibrate(25);
+                vibrate(20);
                 callbacks.onAnswer(true, 12);
                 selLeft = null;
                 selRight = null;
@@ -391,7 +369,7 @@
                 render();
               } else {
                 mistakes++;
-                vibrate([40, 40]);
+                vibrate([35, 35]);
                 callbacks.onAnswer(false, 0);
                 const lBtn = container.querySelector(`.match-item[data-side="left"][data-id="${selLeft}"]`);
                 const rBtn = container.querySelector(`.match-item[data-side="right"][data-id="${selRight}"]`);
@@ -402,7 +380,7 @@
                   selRight = null;
                   lock = false;
                   render();
-                }, 550);
+                }, 500);
               }
             } else {
               render();
@@ -414,9 +392,6 @@
       render();
     },
 
-    // =========================================================================
-    // 5. SEQUENCE (Protokoll-folyamat sorbarendező)
-    // =========================================================================
     _runSequence(container, round, callbacks) {
       const steps = round.steps;
       const pool = shuffle(steps.map((s) => ({ ...s })));
@@ -455,7 +430,7 @@
                 return `
                   <div class="seq-slot ${done ? "done" : isNext ? "next" : ""}">
                     <span class="seq-num">${i + 1}</span>
-                    <span class="seq-text">${done ? esc(done.label) : isNext ? "Koppints a következő lépésre alul!" : "..."}</span>
+                    <span class="seq-text">${done ? esc(done.label) : isNext ? "Válaszd ki a következő lépést alul" : "..."}</span>
                   </div>`;
               }).join("")}
             </div>
@@ -475,13 +450,13 @@
               placed.push(expected);
               errMsg = "";
               points += 15;
-              vibrate(25);
+              vibrate(20);
               callbacks.onAnswer(true, 15);
               render();
             } else {
               wrongTries++;
-              errMsg = `❌ Nem ez a(z) ${placed.length + 1}. lépés! Gondold át újra a sorrendet!`;
-              vibrate([40, 40]);
+              errMsg = `Nem ez a ${placed.length + 1}. lépés. Próbáld újra!`;
+              vibrate([35, 35]);
               callbacks.onAnswer(false, 0);
               render();
             }
@@ -492,9 +467,6 @@
       render();
     },
 
-    // =========================================================================
-    // 6. QUIZ / BOSS BATTLE / FINAL EXAM SIMULATOR
-    // =========================================================================
     _runQuiz(container, round, callbacks) {
       const qs = (round.isExamMode ? round.questions : shuffle(round.questions)).map((q) => {
         const indexed = q.options.map((opt, idx) => ({ opt, isCorrect: idx === q.correct }));
@@ -520,20 +492,20 @@
         }
         const q = qs[idx];
         const pct = Math.round((idx / qs.length) * 100);
-        const bossHp = round.bossName ? Math.max(0, Math.round(((qs.length - correct) / qs.length) * 100)) : null;
+        const solvedPct = Math.round((correct / qs.length) * 100);
 
         container.innerHTML = `
           <div class="game-shell">
             <div class="game-meta-row">
               <span class="game-pill">${esc(round.title)}</span>
+              ${combo >= 2 ? `<span class="combo-pill">${combo}x sorozat</span>` : ""}
               <span class="game-counter">${idx + 1} / ${qs.length}</span>
-              ${combo >= 2 ? `<span class="combo-pill">🔥 ${combo}×</span>` : ""}
             </div>
 
             ${round.bossName ? `
               <div class="boss-bar-wrap">
-                <div class="boss-header"><span>🐉 ${esc(round.bossName)}</span><span>HP: ${bossHp}%</span></div>
-                <div class="boss-track"><div class="boss-fill" style="width:${bossHp}%"></div></div>
+                <div class="boss-header"><span>${esc(round.bossName)}</span><span>Helyes: ${correct}/${qs.length} (${solvedPct}%)</span></div>
+                <div class="boss-track"><div class="boss-fill" style="width:${pct}%"></div></div>
               </div>` : `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`}
 
             <div class="quiz-card">
@@ -571,17 +543,17 @@
               const gain = round.isExamMode ? 20 : (15 + Math.min(combo - 1, 3) * 3);
               correct++;
               points += gain;
-              vibrate(25);
+              vibrate(20);
               callbacks.onAnswer(true, gain);
               fb.innerHTML = `
                 <div class="fb-banner ok">
-                  <div>✅ Helyes válasz! +${gain} XP</div>
+                  <div>Helyes válasz (+${gain} pont)</div>
                   <div class="fb-exp">${esc(q.explain)}</div>
-                  <button class="btn-next-inline" id="qNextBtn">${idx + 1 < qs.length ? "Következő kérdés →" : "Eredmény megtekintése →"}</button>
+                  <button class="btn-next-inline" id="qNextBtn">${idx + 1 < qs.length ? "Következő kérdés" : "Eredmény megtekintése"}</button>
                 </div>`;
             } else {
               combo = 0;
-              vibrate([50, 40, 50]);
+              vibrate([40, 35]);
               callbacks.onAnswer(false, 0);
               mistakes.push({
                 q: q.q,
@@ -591,9 +563,9 @@
               });
               fb.innerHTML = `
                 <div class="fb-banner err">
-                  <div>❌ Sajnos nem talált!</div>
+                  <div>Hibás válasz</div>
                   <div class="fb-exp">${esc(q.explain)}</div>
-                  <button class="btn-next-inline" id="qNextBtn">${idx + 1 < qs.length ? "Következő kérdés →" : "Eredmény megtekintése →"}</button>
+                  <button class="btn-next-inline" id="qNextBtn">${idx + 1 < qs.length ? "Következő kérdés" : "Eredmény megtekintése"}</button>
                 </div>`;
             }
 
