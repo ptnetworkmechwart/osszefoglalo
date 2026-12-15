@@ -4,7 +4,6 @@ Interaktív, játékokkal teletűzdelt, mobilra optimalizált **2×45 perces** d
 
 - **Diák link (GitHub Pages):** `https://ptnetworkmechwart.github.io/osszefoglalo/`
 - **Tanári felület:** `https://ptnetworkmechwart.github.io/osszefoglalo/tanar.html`
-- **Tanári PIN kód:** `tanar2026` (vagy `dori123`)
 
 ## GitHub Pages bekapcsolása (10 másodperc)
 1. Nyisd meg a GitHubon a repóban a **Settings → Pages** menüt.
