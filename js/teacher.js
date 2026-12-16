@@ -45,6 +45,7 @@
     soundAlert: true,
     cheatLocked: false,
     clearedBeforeTs: 0,
+    showFullRanking: true,
     tickTimer: null,
 
     init() {
@@ -148,6 +149,83 @@
       this.tickTimer = setInterval(() => this.render(), 2000);
     },
 
+    // Csak az 5 mp feletti elhagyásokat számító élő rangsor-kalkulátor
+    computeRankMetrics(data) {
+      if (!data) {
+        return {
+          rawXP: 0,
+          accuracyPct: 0,
+          baseScore: 0,
+          sigAwayCount: 0,
+          sigAwaySec: 0,
+          minorAwayCount: 0,
+          penaltyPct: 0,
+          finalScore: 0,
+          eligibleTop3: false
+        };
+      }
+
+      const rawXP = data.totalXP || 0;
+      const accuracyPct = data.accuracyPct || 0;
+      const logs = Array.isArray(data.awayLog) ? data.awayLog : [];
+
+      let sigAwayCount = 0;
+      let sigAwaySec = 0;
+      let minorAwayCount = 0;
+
+      for (const l of logs) {
+        const sec = Number(l && l.sec) || 0;
+        if (sec > 5) {
+          sigAwayCount += 1;
+          sigAwaySec += sec;
+        } else if (sec > 0) {
+          minorAwayCount += 1;
+        }
+      }
+
+      // Ha épp MOST van távol több mint 5 másodperce, azt is azonnal beleszámoljuk
+      if (data.focusState === "away" && data.awaySince) {
+        const liveSec = Math.round((Date.now() - data.awaySince) / 1000);
+        if (liveSec > 5) {
+          sigAwayCount += 1;
+          sigAwaySec += liveSec;
+        }
+      }
+
+      // Pont + pontosság kombinált alap (100% pontosságnál 1.0x, 50%-nál 0.75x, 0%-nál 0.5x)
+      const accFactor = 0.5 + 0.5 * (Math.max(0, Math.min(100, accuracyPct)) / 100);
+      const baseScore = Math.round(rawXP * accFactor);
+
+      // Progresszív büntetés kizárólag az >5 mp-es elhagyások száma és ideje alapján
+      let countPenalty = 0;
+      if (sigAwayCount === 1) countPenalty = 10;
+      else if (sigAwayCount === 2) countPenalty = 22;
+      else if (sigAwayCount === 3) countPenalty = 38;
+      else if (sigAwayCount === 4) countPenalty = 55;
+      else if (sigAwayCount >= 5) countPenalty = Math.min(85, 55 + (sigAwayCount - 4) * 12);
+
+      // Időalapú plusz büntetés (minden 30 mp >5s távol töltött idő után +3%, max 20%)
+      const timePenalty = sigAwayCount > 0 ? Math.min(20, Math.floor(sigAwaySec / 30) * 3) : 0;
+      const penaltyPct = sigAwayCount === 0 ? 0 : Math.min(90, countPenalty + timePenalty);
+
+      const finalScore = Math.max(0, Math.round(baseScore * (1 - penaltyPct / 100)));
+
+      // Top 3 / 5-ös jogosultság: max 2 db >5 mp elhagyás ÉS <60 mp összes >5 mp távol töltött idő ÉS >0 pont
+      const eligibleTop3 = rawXP > 0 && sigAwayCount <= 2 && sigAwaySec < 60;
+
+      return {
+        rawXP,
+        accuracyPct,
+        baseScore,
+        sigAwayCount,
+        sigAwaySec,
+        minorAwayCount,
+        penaltyPct,
+        finalScore,
+        eligibleTop3
+      };
+    },
+
     classifyStudent(name) {
       const data = this.students.get(name);
       if (!data) {
@@ -200,20 +278,34 @@
 
     exportCsv() {
       const headers = [
-        "Név", "Állapot", "Össz pont", "Haladás (%)", "Kész pályák",
+        "Helyezés", "Név", "Állapot", "Rangsor pont (büntetett)", "Top 3 jogosult",
+        "Elért pont", "Pontosság (%)", "Haladás (%)", "Kész pályák",
         "14. Modul pont", "15. Modul pont", "Dolgozat-szimulátor %", "Javasolt jegy",
-        "Pontosság (%)", "Elkalandozások száma", "Távol töltött idő (mp)", "Aktuális pálya"
+        "Elhagyás (>5 mp) db", "Elhagyás (>5 mp) mp", "Büntetés (%)", "Összes elhagyás (<=5mp is)", "Aktuális pálya"
       ];
-      const rows = window.STUDENT_ROSTER.map((name) => {
+
+      const enriched = window.STUDENT_ROSTER.map((name) => {
         const info = this.classifyStudent(name);
+        const rm = this.computeRankMetrics(info.data);
+        return { name, info, rm };
+      }).sort((a, b) => {
+        if (b.rm.finalScore !== a.rm.finalScore) return b.rm.finalScore - a.rm.finalScore;
+        if (b.rm.accuracyPct !== a.rm.accuracyPct) return b.rm.accuracyPct - a.rm.accuracyPct;
+        return a.name.localeCompare(b.name, "hu");
+      });
+
+      const rows = enriched.map(({ name, info, rm }, idx) => {
         const d = info.data;
-        if (!d) return [name, "Nem lépett be", 0, 0, "0/12", 0, 0, "", "", 0, 0, 0, ""];
+        if (!d) {
+          return ["—", name, "Nem lépett be", 0, "Nem", 0, 0, 0, "0/12", 0, 0, "", "", 0, 0, 0, 0, ""];
+        }
         return [
-          name, info.badgeText, d.totalXP || 0, d.progressPct || 0,
+          idx + 1, name, info.badgeText, rm.finalScore, rm.eligibleTop3 ? "Igen" : "Kizárva",
+          d.totalXP || 0, d.accuracyPct || 0, d.progressPct || 0,
           `${d.completedCount || 0}/${d.totalStages || 12}`,
           d.m14Points || 0, d.m15Points || 0,
           d.examPct != null ? d.examPct : "", d.examGrade != null ? d.examGrade : "",
-          d.accuracyPct || 0, d.awayCount || 0, d.totalAwaySec || 0, d.currentStage || ""
+          rm.sigAwayCount, rm.sigAwaySec, rm.penaltyPct, d.awayCount || 0, d.currentStage || ""
         ];
       });
 
@@ -247,6 +339,7 @@
 
     openAwayModal(name) {
       const d = this.students.get(name);
+      const rm = this.computeRankMetrics(d);
       const logs = (d && Array.isArray(d.awayLog)) ? d.awayLog : [];
       const bg = document.createElement("div");
       bg.className = "modal-bg";
@@ -257,17 +350,22 @@
             <button class="t-btn" id="closeLogBtn" aria-label="Bezárás">${ico("x", 15)}</button>
           </div>
           <div class="modal-content">
-            <div style="margin-bottom:12px;color:var(--label-2)">
-              Összes elkalandozás: <b style="color:var(--label)">${d ? d.awayCount || 0 : 0} alkalom</b> •
-              Távol töltött idő: <b style="color:var(--red)">${fmtDur(d ? d.totalAwaySec || 0 : 0)}</b>
+            <div style="margin-bottom:12px;color:var(--label-2);line-height:1.5">
+              Számított (>5 mp) elhagyás: <b style="color:${rm.sigAwayCount > 0 ? "var(--red)" : "#1E7B34"}">${rm.sigAwayCount} db (${fmtDur(rm.sigAwaySec)})</b><br>
+              Rangsor-büntetés: <b style="color:${rm.penaltyPct > 0 ? "var(--red)" : "#1E7B34"}">-${rm.penaltyPct}%</b> •
+              Top 3 jogosultság: <b>${rm.eligibleTop3 ? "Jogosult" : "Kizárva"}</b><br>
+              <span style="font-size:12px">Az 5 mp vagy rövidebb elhagyások (${rm.minorAwayCount} db) nem járnak büntetéssel.</span>
             </div>
             ${logs.length === 0
               ? `<div style="color:#1E7B34;font-weight:600">Nincs rögzített elkalandozás ennél a diáknál.</div>`
-              : logs.map((l) => `
-                <div class="log-row">
-                  <div style="font-weight:500">${esc(l.at)} — ${esc(l.stage || "")}</div>
-                  <div style="color:var(--red);font-weight:700;white-space:nowrap">${fmtDur(l.sec)}</div>
-                </div>`).join("")}
+              : logs.map((l) => {
+                const isSig = (l.sec || 0) > 5;
+                return `
+                <div class="log-row" style="${isSig ? "border-left:3px solid var(--red)" : "opacity:0.65"}">
+                  <div style="font-weight:500">${esc(l.at)} — ${esc(l.stage || "")} ${isSig ? "" : '<span style="font-size:11px;color:var(--label-2)">(<=5 mp, nem büntetett)</span>'}</div>
+                  <div style="color:${isSig ? "var(--red)" : "var(--label-2)"};font-weight:700;white-space:nowrap">${fmtDur(l.sec)}</div>
+                </div>`;
+              }).join("")}
           </div>
         </div>`;
       document.body.appendChild(bg);
@@ -279,7 +377,11 @@
       const root = document.getElementById("teacherRoot");
       if (!root) return;
 
-      const all = window.STUDENT_ROSTER.map((n) => this.classifyStudent(n));
+      const all = window.STUDENT_ROSTER.map((n) => {
+        const info = this.classifyStudent(n);
+        info.rank = this.computeRankMetrics(info.data);
+        return info;
+      });
       const joinedList = all.filter((s) => s.joined);
       const activeCount = all.filter((s) => s.liveState === "active").length;
       const awayNowList = all.filter((s) => s.liveState === "away" || s.liveState === "blur");
@@ -291,8 +393,20 @@
         ? Math.round(joinedList.reduce((acc, s) => acc + (s.data.progressPct || 0), 0) / joinedList.length)
         : 0;
 
+      // Élő rangsor: pont + pontosság + >5 mp elhagyás-büntetés alapján
+      const rankedJoined = joinedList.slice().sort((a, b) => {
+        if (b.rank.finalScore !== a.rank.finalScore) return b.rank.finalScore - a.rank.finalScore;
+        if (b.rank.accuracyPct !== a.rank.accuracyPct) return b.rank.accuracyPct - a.rank.accuracyPct;
+        if (a.rank.sigAwayCount !== b.rank.sigAwayCount) return a.rank.sigAwayCount - b.rank.sigAwayCount;
+        return a.name.localeCompare(b.name, "hu");
+      });
+
+      // Top 3 tiszta dobogó: KIZÁRÓLAG jogosult diákok (max 2 db >5 mp elhagyás és <60 mp)
+      const cleanTop3 = rankedJoined.filter((s) => s.rank.eligibleTop3).slice(0, 3);
+      const top3Names = new Set(cleanTop3.map((s) => s.name));
+
       let visible = all.filter((s) => {
-        if (this.filter === "away") return s.liveState === "away" || s.liveState === "blur" || (s.data && (s.data.awayCount || 0) > 0);
+        if (this.filter === "away") return s.liveState === "away" || s.liveState === "blur" || s.rank.sigAwayCount > 0;
         if (this.filter === "active") return s.liveState === "active";
         if (this.filter === "notjoined") return !s.joined;
         if (this.filter === "done") return s.data && (s.data.completedCount || 0) >= (s.data.totalStages || 12);
@@ -300,13 +414,17 @@
       });
 
       visible.sort((a, b) => {
+        if (this.sortBy === "rank_desc") {
+          if (b.rank.finalScore !== a.rank.finalScore) return b.rank.finalScore - a.rank.finalScore;
+          return b.rank.accuracyPct - a.rank.accuracyPct || a.name.localeCompare(b.name, "hu");
+        }
         if (this.sortBy === "away_first") {
           if (a.priority !== b.priority) return a.priority - b.priority;
-          return (b.data?.totalXP || 0) - (a.data?.totalXP || 0) || a.name.localeCompare(b.name, "hu");
+          return b.rank.finalScore - a.rank.finalScore || a.name.localeCompare(b.name, "hu");
         }
         if (this.sortBy === "xp_desc") return (b.data?.totalXP || -1) - (a.data?.totalXP || -1) || a.name.localeCompare(b.name, "hu");
         if (this.sortBy === "progress_desc") return (b.data?.progressPct || -1) - (a.data?.progressPct || -1) || a.name.localeCompare(b.name, "hu");
-        if (this.sortBy === "away_count") return (b.data?.awayCount || -1) - (a.data?.awayCount || -1) || (b.data?.totalAwaySec || 0) - (a.data?.totalAwaySec || 0);
+        if (this.sortBy === "away_count") return b.rank.sigAwayCount - a.rank.sigAwayCount || b.rank.sigAwaySec - a.rank.sigAwaySec;
         return a.name.localeCompare(b.name, "hu");
       });
 
@@ -351,19 +469,95 @@
             </div>
           </section>
 
+          <section class="rank-panel">
+            <div class="rank-header">
+              <div>
+                <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
+                <div class="rank-rule">
+                  Számítás: Pont × (50% + 50% × Pontosság) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (1x: -10%, 2x: -22%, 3x+: -38%..-90% és kizárva a Top 3-ból; 60 mp+ távol szintén kizárva).
+                </div>
+              </div>
+              <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
+            </div>
+
+            ${cleanTop3.length === 0
+              ? `<div style="font-size:13px;color:var(--label-2);padding:8px 0">Még nincs ponttal rendelkező, tiszta munkával vezető diák.</div>`
+              : `<div class="podium-grid">
+                  ${cleanTop3.map((s, i) => `
+                    <div class="podium-card place-${i + 1}">
+                      <div class="podium-num">${i + 1}</div>
+                      <div class="podium-info">
+                        <div class="podium-name">${esc(s.name)}</div>
+                        <div class="podium-meta">${s.rank.rawXP} pont • ${s.rank.accuracyPct}% • ${s.rank.sigAwayCount === 0 ? "0 elhagyás" : `${s.rank.sigAwayCount}x (>5mp, -${s.rank.penaltyPct}%)`}</div>
+                      </div>
+                      <div class="podium-score">${s.rank.finalScore}</div>
+                    </div>`).join("")}
+                </div>`}
+
+            ${this.showFullRanking && rankedJoined.length > 0 ? `
+              <div class="rank-table-wrap">
+                <table class="rank-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Diák</th>
+                      <th>Elért pont</th>
+                      <th>Pontosság</th>
+                      <th>&gt;5 mp elhagyás</th>
+                      <th>Büntetés</th>
+                      <th>Rangsor pont</th>
+                      <th>Státusz</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${rankedJoined.map((s, idx) => {
+                      const r = s.rank;
+                      const isTop = top3Names.has(s.name);
+                      const statusHtml = isTop
+                        ? `<span class="pen-tag pen-clean">Top 3 jogosult</span>`
+                        : !r.eligibleTop3 && (r.sigAwayCount >= 3 || r.sigAwaySec >= 60)
+                          ? `<span class="pen-tag pen-dq">Kizárva Top 3-ból</span>`
+                          : r.sigAwayCount > 0
+                            ? `<span class="pen-tag pen-warn">Büntetett (-${r.penaltyPct}%)</span>`
+                            : `<span class="pen-tag pen-clean">Tiszta</span>`;
+                      return `
+                        <tr class="${isTop ? "is-top3" : (!r.eligibleTop3 && r.sigAwayCount >= 3) ? "is-penalized" : ""}">
+                          <td><b>${idx + 1}.</b></td>
+                          <td>
+                            <div style="font-weight:600">${esc(s.name)}</div>
+                            <div style="font-size:11px;color:var(--label-2)">${esc(s.data.currentStage || "Áttekintés")}</div>
+                          </td>
+                          <td>${r.rawXP}</td>
+                          <td>${r.accuracyPct}%</td>
+                          <td style="color:${r.sigAwayCount > 0 ? "var(--red)" : "#1E7B34"};font-weight:${r.sigAwayCount > 0 ? "600" : "500"}">
+                            <button class="away-stat ${r.sigAwayCount > 0 ? "has-away" : ""}" data-log="${esc(s.name)}" style="padding:2px 6px">
+                              ${r.sigAwayCount}x (${fmtDur(r.sigAwaySec)})
+                            </button>
+                          </td>
+                          <td style="color:${r.penaltyPct > 0 ? "var(--red)" : "var(--label-2)"};font-weight:600">${r.penaltyPct > 0 ? `-${r.penaltyPct}%` : "0%"}</td>
+                          <td style="font-weight:700;font-size:14px;color:var(--label)">${r.finalScore}</td>
+                          <td>${statusHtml}</td>
+                        </tr>`;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>` : ""}
+          </section>
+
           <section class="controls-bar">
             <div class="filter-chips">
               <button class="chip ${this.filter === "all" ? "active" : ""}" data-f="all">Mind (${all.length})</button>
-              <button class="chip red ${this.filter === "away" ? "active" : ""}" data-f="away">Elkalandozók (${all.filter((s) => s.liveState === "away" || s.liveState === "blur" || (s.data && s.data.awayCount > 0)).length})</button>
+              <button class="chip red ${this.filter === "away" ? "active" : ""}" data-f="away">Elkalandozók &gt;5mp (${all.filter((s) => s.liveState === "away" || s.liveState === "blur" || s.rank.sigAwayCount > 0).length})</button>
               <button class="chip ${this.filter === "active" ? "active" : ""}" data-f="active">Aktívak (${activeCount})</button>
               <button class="chip ${this.filter === "notjoined" ? "active" : ""}" data-f="notjoined">Nem lépett be (${notJoinedCount})</button>
               <button class="chip ${this.filter === "done" ? "active" : ""}" data-f="done">Kész (${all.filter((s) => s.data && s.data.completedCount >= 12).length})</button>
             </div>
             <select id="sortSelect" class="sort-select">
               <option value="away_first" ${this.sortBy === "away_first" ? "selected" : ""}>Rendezés: Elkalandozók elöl</option>
-              <option value="xp_desc" ${this.sortBy === "xp_desc" ? "selected" : ""}>Rendezés: Pontszám</option>
+              <option value="rank_desc" ${this.sortBy === "rank_desc" ? "selected" : ""}>Rendezés: Élő rangsor (büntetéssel)</option>
+              <option value="xp_desc" ${this.sortBy === "xp_desc" ? "selected" : ""}>Rendezés: Nyers pontszám</option>
               <option value="progress_desc" ${this.sortBy === "progress_desc" ? "selected" : ""}>Rendezés: Haladás %</option>
-              <option value="away_count" ${this.sortBy === "away_count" ? "selected" : ""}>Rendezés: Kilépések száma</option>
+              <option value="away_count" ${this.sortBy === "away_count" ? "selected" : ""}>Rendezés: &gt;5 mp elhagyások</option>
               <option value="name" ${this.sortBy === "name" ? "selected" : ""}>Rendezés: Névsor (A–Z)</option>
             </select>
           </section>
@@ -376,8 +570,7 @@
               const done = d ? d.completedCount || 0 : 0;
               const tot = d ? d.totalStages || 12 : 12;
               const acc = d ? d.accuracyPct || 0 : 0;
-              const awayC = d ? d.awayCount || 0 : 0;
-              const awayS = d ? d.totalAwaySec || 0 : 0;
+              const r = s.rank;
               const examStr = d && d.examPct != null ? `${d.examPct}% (${d.examGrade})` : "—";
               return `
                 <article class="stu-card ${s.cardCls}">
@@ -392,7 +585,7 @@
                   <div class="stu-pbar"><div class="stu-pfill" style="width:${prog}%"></div></div>
 
                   <div class="stu-metrics">
-                    <div class="sm-box"><div class="sm-val">${xp}</div><div class="sm-lbl">Pont</div></div>
+                    <div class="sm-box"><div class="sm-val">${r.finalScore}</div><div class="sm-lbl">Rangsor (${xp})</div></div>
                     <div class="sm-box"><div class="sm-val">${done}/${tot}</div><div class="sm-lbl">Pálya (${prog}%)</div></div>
                     <div class="sm-box"><div class="sm-val">${acc}%</div><div class="sm-lbl">Pontosság</div></div>
                     <div class="sm-box"><div class="sm-val" style="color:var(--blue)">${examStr}</div><div class="sm-lbl">Vizsga</div></div>
@@ -405,8 +598,8 @@
                     </div>` : ""}
 
                   <div class="stu-footer">
-                    <button class="away-stat ${awayC > 0 ? "has-away" : ""}" data-log="${esc(s.name)}">
-                      ${awayC > 0 ? `${awayC}x elment (${fmtDur(awayS)}) — Napló` : "0 elkalandozás"}
+                    <button class="away-stat ${r.sigAwayCount > 0 ? "has-away" : ""}" data-log="${esc(s.name)}">
+                      ${r.sigAwayCount > 0 ? `${r.sigAwayCount}x (>5mp, -${r.penaltyPct}%) — Napló` : "0 elhagyás (>5mp)"}
                     </button>
                     ${s.joined ? `<button class="nudge-btn" data-nudge="${esc(s.name)}">${ico("bell", 13)}<span>Figyelmeztet</span></button>` : ""}
                   </div>
@@ -424,6 +617,10 @@
       document.getElementById("exportCsvBtn").addEventListener("click", () => this.exportCsv());
       document.getElementById("printBtn").addEventListener("click", () => window.print());
       document.getElementById("resetBtn").addEventListener("click", () => this.resetAllStudents());
+      document.getElementById("toggleRankTableBtn").addEventListener("click", () => {
+        this.showFullRanking = !this.showFullRanking;
+        this.render();
+      });
       document.getElementById("sortSelect").addEventListener("change", (e) => {
         this.sortBy = e.target.value;
         this.render();
