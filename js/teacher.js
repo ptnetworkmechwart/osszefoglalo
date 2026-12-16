@@ -7,7 +7,37 @@
   const BREAK_END_SEC = 10 * 3600 + 20 * 60;   // 10:20:00
   // Az egyes pályák kumulatív maximális pontjai (curriculum.js alapján, 0..12 pálya)
   const CUMULATIVE_STAGE_MAX = [0, 289, 626, 905, 1308, 1578, 1863, 2092, 2285, 2604, 2935, 3300, 3815];
+  const TIE_GAP_PCT = 1.5; // 1,5%-on belüli különbségnél megosztott helyezés
   const ico = (name, size = 15) => window.IOS_ICONS.svg(name, size);
+
+  // Megosztott helyezések kiosztása (1,5%-on belül azonos helyezés, verseny-sorszámozással)
+  function assignSharedPlaces(sortedList, getScore) {
+    const placeCounts = new Map();
+    const places = [];
+    let anchorScore = null;
+    let currentPlace = 1;
+
+    sortedList.forEach((item, idx) => {
+      const sc = getScore(item);
+      if (idx === 0) {
+        currentPlace = 1;
+        anchorScore = sc;
+      } else if (sc > 0 && anchorScore !== null && (anchorScore - sc) <= TIE_GAP_PCT) {
+        // Megosztott helyezés: marad az aktuális helyezés
+      } else {
+        currentPlace = idx + 1;
+        anchorScore = sc;
+      }
+      places.push(currentPlace);
+      placeCounts.set(currentPlace, (placeCounts.get(currentPlace) || 0) + 1);
+    });
+
+    return sortedList.map((item, idx) => ({
+      item,
+      place: places[idx],
+      isShared: (placeCounts.get(places[idx]) || 0) > 1
+    }));
+  }
 
   function nowSecOfDay() {
     const d = new Date();
@@ -432,19 +462,30 @@
         const rm = this.computeRankMetrics(info.data);
         return { name, info, rm };
       }).sort((a, b) => {
+        const aHas = a.rm.completedCount > 0 ? 1 : 0;
+        const bHas = b.rm.completedCount > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
         if (b.rm.finalScore !== a.rm.finalScore) return b.rm.finalScore - a.rm.finalScore;
         if (b.rm.accuracyPct !== a.rm.accuracyPct) return b.rm.accuracyPct - a.rm.accuracyPct;
         if (b.rm.completedCount !== a.rm.completedCount) return b.rm.completedCount - a.rm.completedCount;
         return a.name.localeCompare(b.name, "hu");
       });
 
-      const rows = enriched.map(({ name, info, rm }, idx) => {
+      const joinedEnriched = enriched.filter((e) => e.info.joined);
+      const placedMap = new Map();
+      assignSharedPlaces(joinedEnriched, (e) => e.rm.finalScore).forEach((p) => {
+        placedMap.set(p.item.name, p);
+      });
+
+      const rows = enriched.map(({ name, info, rm }) => {
         const d = info.data;
         if (!d) {
           return ["—", name, "Nem lépett be", 0, "Nem", 0, 0, 0, 0, "0/12", 0, 0, "", "", 0, 0, 0, 0, ""];
         }
+        const pl = placedMap.get(name);
+        const placeLabel = pl ? (pl.isShared ? `${pl.place}. (megosztott)` : `${pl.place}.`) : "—";
         return [
-          idx + 1, name, info.badgeText, rm.finalScore, rm.eligibleTop3 ? "Igen" : "Kizárva",
+          placeLabel, name, info.badgeText, rm.finalScore, rm.eligibleTop3 ? "Igen" : "Kizárva",
           rm.stagePct, d.accuracyPct || 0, d.totalXP || 0, d.progressPct || 0,
           `${d.completedCount || 0}/${d.totalStages || 12}`,
           d.m14Points || 0, d.m15Points || 0,
@@ -555,9 +596,15 @@
         return a.name.localeCompare(b.name, "hu");
       });
 
-      // Top 3 tiszta dobogó: KIZÁRÓLAG jogosult diákok (max 2 db >5 mp elhagyás és <60 mp)
-      const cleanTop3 = rankedJoined.filter((s) => s.rank.eligibleTop3).slice(0, 3);
-      const top3Names = new Set(cleanTop3.map((s) => s.name));
+      // Megosztott helyezések kiszámítása a teljes rangsorra (1,5%-on belül azonos helyezés)
+      const rankedWithPlaces = assignSharedPlaces(rankedJoined, (s) => s.rank.finalScore);
+
+      // Top 3 tiszta dobogó: KIZÁRÓLAG jogosult diákok (min. 2 pálya, max 2 db >5 mp elhagyás, <60 mp)
+      // Megosztott helyezésekkel: minden olyan jogosult diák felkerül a dobogóra, akinek a helyezése <= 3!
+      const eligibleSorted = rankedJoined.filter((s) => s.rank.eligibleTop3);
+      const cleanTop3 = assignSharedPlaces(eligibleSorted, (s) => s.rank.finalScore)
+        .filter((entry) => entry.place <= 3);
+      const top3Names = new Set(cleanTop3.map((e) => e.item.name));
 
       let visible = all.filter((s) => {
         if (this.filter === "away") return s.liveState === "away" || s.liveState === "blur" || s.rank.sigAwayCount > 0;
@@ -629,7 +676,7 @@
               <div>
                 <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
                 <div class="rank-rule">
-                  Számítás: <b>Minőség%</b> (60% Pontosság + 40% Modul-%) × <b>Haladás-szorzó</b> (55% → 100% a 12/12-ig) − <b>&gt;5 mp elhagyás büntetés</b>. A 10:10–10:20 szünet és a 12/12 utáni kilépés <b>nem</b> számít.
+                  Számítás: <b>Minőség%</b> (60% Pontosság + 40% Modul-%) × <b>Haladás-szorzó</b> (55% → 100%) − <b>&gt;5 mp elhagyás büntetés</b>. <b>Megosztott helyezés:</b> 1,5%-on belüli különbségnél. A 10:10–10:20 szünet és a 12/12 utáni kilépés <b>nem</b> számít.
                 </div>
               </div>
               <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
@@ -638,23 +685,23 @@
             ${cleanTop3.length === 0
               ? `<div style="font-size:13px;color:var(--label-2);padding:8px 0">Még nincs legalább 2 kész pályával és tiszta munkával vezető diák.</div>`
               : `<div class="podium-grid">
-                  ${cleanTop3.map((s, i) => `
-                    <div class="podium-card place-${i + 1}">
-                      <div class="podium-num">${i + 1}</div>
+                  ${cleanTop3.map(({ item: s, place, isShared }) => `
+                    <div class="podium-card place-${place}">
+                      <div class="podium-num">${place}</div>
                       <div class="podium-info">
-                        <div class="podium-name">${esc(s.name)}</div>
+                        <div class="podium-name">${esc(s.name)} ${isShared ? `<span class="pen-tag pen-clean" style="margin-left:4px;font-size:10px">Megosztott ${place}.</span>` : ""}</div>
                         <div class="podium-meta">${s.rank.completedCount}/12 pálya • Pontosság: ${s.rank.accuracyPct}% • Modul: ${s.rank.stagePct}% • ${s.rank.sigAwayCount === 0 ? "0 elhagyás" : `${s.rank.sigAwayCount}x (-${s.rank.penaltyPct}%)`}</div>
                       </div>
                       <div class="podium-score">${s.rank.finalScore}%</div>
                     </div>`).join("")}
                 </div>`}
 
-            ${this.showFullRanking && rankedJoined.length > 0 ? `
+            ${this.showFullRanking && rankedWithPlaces.length > 0 ? `
               <div class="rank-table-wrap">
                 <table class="rank-table">
                   <thead>
                     <tr>
-                      <th>#</th>
+                      <th>Hely</th>
                       <th>Diák</th>
                       <th>Kész</th>
                       <th>Modul %</th>
@@ -666,11 +713,11 @@
                     </tr>
                   </thead>
                   <tbody>
-                    ${rankedJoined.map((s, idx) => {
+                    ${rankedWithPlaces.map(({ item: s, place, isShared }) => {
                       const r = s.rank;
                       const isTop = top3Names.has(s.name);
                       const statusHtml = isTop
-                        ? `<span class="pen-tag pen-clean">Top 3 jogosult</span>`
+                        ? `<span class="pen-tag pen-clean">${isShared ? `Megosztott ${place}. (Top 3)` : "Top 3 jogosult"}</span>`
                         : (r.sigAwayCount >= 3 || r.sigAwaySec >= 60)
                           ? `<span class="pen-tag pen-dq">Kizárva Top 3-ból</span>`
                           : r.completedCount < 2
@@ -680,7 +727,10 @@
                               : `<span class="pen-tag pen-clean">Tiszta</span>`;
                       return `
                         <tr class="${isTop ? "is-top3" : (r.sigAwayCount >= 3 || r.sigAwaySec >= 60) ? "is-penalized" : ""}">
-                          <td><b>${idx + 1}.</b></td>
+                          <td>
+                            <b>${place}.</b>
+                            ${isShared ? `<div style="font-size:10px;color:var(--blue);font-weight:600">megosztott</div>` : ""}
+                          </td>
                           <td>
                             <div style="font-weight:600">${esc(s.name)}</div>
                             <div style="font-size:11px;color:var(--label-2)">${r.rawXP} pont • ${esc(s.data.currentStage || "Áttekintés")}</div>
