@@ -2,7 +2,46 @@
 (function () {
   const VALID_PINS = ["tanar2026", "dori123"];
   const ROOM = window.getNetQuestRoom();
+  const LOCK_STORAGE_KEY = "netquest_finished_lock_v1_" + ROOM;
+  const BREAK_START_SEC = 10 * 3600 + 10 * 60; // 10:10:00
+  const BREAK_END_SEC = 10 * 3600 + 20 * 60;   // 10:20:00
   const ico = (name, size = 15) => window.IOS_ICONS.svg(name, size);
+
+  function nowSecOfDay() {
+    const d = new Date();
+    return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  }
+
+  function isBreakTimeNow() {
+    const s = nowSecOfDay();
+    return s >= BREAK_START_SEC && s < BREAK_END_SEC;
+  }
+
+  function parseTimeStrToSec(str) {
+    const m = String(str || "").match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return null;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0);
+  }
+
+  // Kiszámolja, hogy egy [startSec, endSec] távol töltött intervallumból
+  // hány másodperc esett a 10:10–10:20 szüneten KÍVÜLRE.
+  function outsideBreakSeconds(startSec, endSec) {
+    const total = Math.max(0, endSec - startSec);
+    if (total === 0) return 0;
+    const overlapStart = Math.max(startSec, BREAK_START_SEC);
+    const overlapEnd = Math.min(endSec, BREAK_END_SEC);
+    const overlap = Math.max(0, overlapEnd - overlapStart);
+    return Math.max(0, total - overlap);
+  }
+
+  function effectiveAwayLogSec(logEntry) {
+    const rawSec = Number(logEntry && logEntry.sec) || 0;
+    if (rawSec <= 0) return 0;
+    const endSec = parseTimeStrToSec(logEntry.at);
+    if (endSec == null) return rawSec;
+    const startSec = Math.max(0, endSec - rawSec);
+    return outsideBreakSeconds(startSec, endSec);
+  }
 
   function esc(str) {
     return String(str == null ? "" : str)
@@ -40,6 +79,7 @@
     sync: null,
     syncStatus: { state: "connecting", text: "Csatlakozás..." },
     students: new Map(),
+    finishedLocks: new Map(), // name -> lezárt 12/12 pillanatkép (utána nem számolunk kilépést)
     filter: "all",
     sortBy: "away_first",
     soundAlert: true,
@@ -58,10 +98,31 @@
           const c = JSON.parse(savedCtrl);
           if (typeof c.cheatLocked === "boolean") this.cheatLocked = c.cheatLocked;
         }
+        const savedLocks = localStorage.getItem(LOCK_STORAGE_KEY);
+        if (savedLocks) {
+          const parsed = JSON.parse(savedLocks);
+          const minTs = Date.now() - 3 * 60 * 60 * 1000;
+          if (parsed && typeof parsed === "object") {
+            Object.entries(parsed).forEach(([k, v]) => {
+              if (v && (v.lockedAt || 0) >= minTs) {
+                this.finishedLocks.set(k, v);
+                this.students.set(k, v);
+              }
+            });
+          }
+        }
       } catch {}
 
       if (this.authenticated) this.startLive();
       else this.renderPinGate();
+    },
+
+    saveFinishedLocks() {
+      try {
+        const obj = {};
+        this.finishedLocks.forEach((v, k) => { obj[k] = v; });
+        localStorage.setItem(LOCK_STORAGE_KEY, JSON.stringify(obj));
+      } catch {}
     },
 
     renderPinGate(errMsg = "") {
@@ -110,6 +171,9 @@
           if (!payload || !payload.name) return;
           if (!window.RosterUtil.isValidStudent(payload.name)) return;
 
+          // Ha a diák már végzett (12/12) és le lett zárva, többé ne módosítsuk és ne számoljuk a kilépéseit!
+          if (this.finishedLocks.has(payload.name)) return;
+
           if (payload._lwtOffline) {
             const existing = this.students.get(payload.name);
             if (existing) {
@@ -128,7 +192,25 @@
           const prev = this.students.get(payload.name);
           if (prev && prev.lastSeen && payload.lastSeen && payload.lastSeen < prev.lastSeen) return;
 
-          if (this.soundAlert && payload.focusState === "away" && (!prev || prev.focusState !== "away")) {
+          // Ha most érte el a 12/12-t, azonnal lezárjuk az állapotát!
+          const totalStages = payload.totalStages || 12;
+          if ((payload.completedCount || 0) >= totalStages) {
+            const lockedSnap = {
+              ...payload,
+              focusState: "finished",
+              awaySince: null,
+              lockedAt: payload.lastSeen || Date.now(),
+              _finishedLocked: true
+            };
+            this.finishedLocks.set(payload.name, lockedSnap);
+            this.students.set(payload.name, lockedSnap);
+            this.saveFinishedLocks();
+            this.render();
+            return;
+          }
+
+          // Szünetben (10:10–10:20) ne sípoljon elkalandozásra
+          if (!isBreakTimeNow() && this.soundAlert && payload.focusState === "away" && (!prev || prev.focusState !== "away")) {
             beepAlert();
           }
 
@@ -172,23 +254,33 @@
       let sigAwayCount = 0;
       let sigAwaySec = 0;
       let minorAwayCount = 0;
+      let breakIgnoredCount = 0;
 
       for (const l of logs) {
-        const sec = Number(l && l.sec) || 0;
-        if (sec > 5) {
+        const rawSec = Number(l && l.sec) || 0;
+        const effSec = effectiveAwayLogSec(l);
+        if (rawSec > 0 && effSec === 0) {
+          breakIgnoredCount += 1;
+        } else if (effSec > 5) {
           sigAwayCount += 1;
-          sigAwaySec += sec;
-        } else if (sec > 0) {
+          sigAwaySec += effSec;
+        } else if (effSec > 0) {
           minorAwayCount += 1;
         }
       }
 
-      // Ha épp MOST van távol több mint 5 másodperce, azt is azonnal beleszámoljuk
-      if (data.focusState === "away" && data.awaySince) {
-        const liveSec = Math.round((Date.now() - data.awaySince) / 1000);
-        if (liveSec > 5) {
+      // Ha épp MOST van távol (és még nem végzett 12/12-vel!), csak a szüneten KÍVÜLI >5 mp számít
+      const isFinished = data._finishedLocked || (data.completedCount || 0) >= (data.totalStages || 12);
+      if (!isFinished && data.focusState === "away" && data.awaySince) {
+        const startDate = new Date(data.awaySince);
+        const startSec = startDate.getHours() * 3600 + startDate.getMinutes() * 60 + startDate.getSeconds();
+        const endSec = nowSecOfDay();
+        const liveEffSec = endSec >= startSec
+          ? outsideBreakSeconds(startSec, endSec)
+          : (isBreakTimeNow() ? 0 : Math.round((Date.now() - data.awaySince) / 1000));
+        if (liveEffSec > 5) {
           sigAwayCount += 1;
-          sigAwaySec += liveSec;
+          sigAwaySec += liveEffSec;
         }
       }
 
@@ -196,7 +288,7 @@
       const accFactor = 0.5 + 0.5 * (Math.max(0, Math.min(100, accuracyPct)) / 100);
       const baseScore = Math.round(rawXP * accFactor);
 
-      // Progresszív büntetés kizárólag az >5 mp-es elhagyások száma és ideje alapján
+      // Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyások száma és ideje alapján
       let countPenalty = 0;
       if (sigAwayCount === 1) countPenalty = 10;
       else if (sigAwayCount === 2) countPenalty = 22;
@@ -220,6 +312,7 @@
         sigAwayCount,
         sigAwaySec,
         minorAwayCount,
+        breakIgnoredCount,
         penaltyPct,
         finalScore,
         eligibleTop3
@@ -239,6 +332,24 @@
       const now = Date.now();
       const ageSec = Math.max(0, Math.round((now - (data.lastSeen || now)) / 1000));
       const liveState = data.focusState || "active";
+
+      // 12/12 kész -> lezárva, többé nem figyeljük a kilépéseit
+      if (data._finishedLocked || (data.completedCount || 0) >= (data.totalStages || 12)) {
+        return {
+          name, joined: true, liveState: "finished",
+          badgeText: "Lezárva (12/12 kész)", badgeCls: "sb-active", cardCls: "st-active",
+          priority: 4, data
+        };
+      }
+
+      // Szünet (10:10–10:20) alatt ne riasszon pirossal
+      if (isBreakTimeNow() && (liveState === "away" || liveState === "blur" || liveState === "offline" || ageSec > 38)) {
+        return {
+          name, joined: true, liveState: "break",
+          badgeText: "Szünet (10:10–10:20)", badgeCls: "sb-offline", cardCls: "",
+          priority: 4, data
+        };
+      }
 
       if (liveState === "away") {
         const awayLiveSec = data.awaySince ? Math.max(1, Math.round((now - data.awaySince) / 1000)) : ageSec;
@@ -326,6 +437,8 @@
       if (!confirm("Új órát indítasz és nullázod az összes diák eddigi pontját és elkalandozás-naplóját?")) return;
       this.clearedBeforeTs = Date.now();
       this.students.clear();
+      this.finishedLocks.clear();
+      try { localStorage.removeItem(LOCK_STORAGE_KEY); } catch {}
       window.STUDENT_ROSTER.forEach((n) => this.sync.clearStudentRetained(n));
       this.sync.sendTeacherControl({ resetEpoch: this.clearedBeforeTs, cheatLocked: this.cheatLocked });
       this.render();
@@ -351,18 +464,21 @@
           </div>
           <div class="modal-content">
             <div style="margin-bottom:12px;color:var(--label-2);line-height:1.5">
-              Számított (>5 mp) elhagyás: <b style="color:${rm.sigAwayCount > 0 ? "var(--red)" : "#1E7B34"}">${rm.sigAwayCount} db (${fmtDur(rm.sigAwaySec)})</b><br>
+              Számított (&gt;5 mp, szüneten kívüli) elhagyás: <b style="color:${rm.sigAwayCount > 0 ? "var(--red)" : "#1E7B34"}">${rm.sigAwayCount} db (${fmtDur(rm.sigAwaySec)})</b><br>
               Rangsor-büntetés: <b style="color:${rm.penaltyPct > 0 ? "var(--red)" : "#1E7B34"}">-${rm.penaltyPct}%</b> •
               Top 3 jogosultság: <b>${rm.eligibleTop3 ? "Jogosult" : "Kizárva"}</b><br>
-              <span style="font-size:12px">Az 5 mp vagy rövidebb elhagyások (${rm.minorAwayCount} db) nem járnak büntetéssel.</span>
+              <span style="font-size:12px">A 10:10–10:20 közötti szünetben (${rm.breakIgnoredCount || 0} db), a &le;5 mp-es eseteknél (${rm.minorAwayCount} db), valamint 12/12 befejezés után a rendszer nem büntet.</span>
             </div>
             ${logs.length === 0
               ? `<div style="color:#1E7B34;font-weight:600">Nincs rögzített elkalandozás ennél a diáknál.</div>`
               : logs.map((l) => {
-                const isSig = (l.sec || 0) > 5;
+                const effSec = effectiveAwayLogSec(l);
+                const isBreakSkip = (Number(l.sec) || 0) > 0 && effSec === 0;
+                const isSig = effSec > 5;
+                const tag = isBreakSkip ? "(10:10–10:20 szünet, nem számít)" : (!isSig ? "(&le;5 mp, nem büntetett)" : "");
                 return `
-                <div class="log-row" style="${isSig ? "border-left:3px solid var(--red)" : "opacity:0.65"}">
-                  <div style="font-weight:500">${esc(l.at)} — ${esc(l.stage || "")} ${isSig ? "" : '<span style="font-size:11px;color:var(--label-2)">(<=5 mp, nem büntetett)</span>'}</div>
+                <div class="log-row" style="${isSig ? "border-left:3px solid var(--red)" : "opacity:0.6"}">
+                  <div style="font-weight:500">${esc(l.at)} — ${esc(l.stage || "")} ${tag ? `<span style="font-size:11px;color:var(--label-2)">${tag}</span>` : ""}</div>
                   <div style="color:${isSig ? "var(--red)" : "var(--label-2)"};font-weight:700;white-space:nowrap">${fmtDur(l.sec)}</div>
                 </div>`;
               }).join("")}
@@ -437,6 +553,7 @@
                 <span class="live-pill ${this.syncStatus.state === "connected" ? "" : "warn"}">
                   <span class="live-dot"></span> ${esc(this.syncStatus.text)}
                 </span>
+                ${isBreakTimeNow() ? `<span class="live-pill warn">Szünet aktív (10:10–10:20) — kilépések szüneteltetve</span>` : ""}
                 <span>Szoba: <b>${esc(ROOM)}</b></span>
                 <a href="index.html" style="color:var(--blue);text-decoration:none;font-weight:500">Diák nézet</a>
               </div>
@@ -474,7 +591,7 @@
               <div>
                 <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
                 <div class="rank-rule">
-                  Számítás: Pont × (50% + 50% × Pontosság) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (1x: -10%, 2x: -22%, 3x+: -38%..-90% és kizárva a Top 3-ból; 60 mp+ távol szintén kizárva).
+                  Számítás: Pont × (50% + 50% × Pontosság) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (10:10–10:20 szünet és 12/12 befejezés utáni kilépések <b>nem</b> számítanak).
                 </div>
               </div>
               <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
