@@ -311,7 +311,14 @@
         qualityPct = accuracyPct;
       }
 
-      // 3) Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyásokra
+      // 3) Előrehaladás-szorzó: 0.55 + 0.45 * (kész / 12)
+      // Így a minőség (%) a fő szempont, de aki 3x több pályát csinált meg jól,
+      // az megelőzi azt, aki csak harmadannyinál jár — míg a 60%-os végigpörgetés továbbra sem nyer!
+      const totalStages = data.totalStages || 12;
+      const progressFactor = 0.55 + 0.45 * Math.min(1, completedCount / totalStages);
+      const weightedQuality = qualityPct * progressFactor;
+
+      // 4) Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyásokra
       let countPenalty = 0;
       if (sigAwayCount === 1) countPenalty = 10;
       else if (sigAwayCount === 2) countPenalty = 22;
@@ -322,8 +329,8 @@
       const timePenalty = sigAwayCount > 0 ? Math.min(20, Math.floor(sigAwaySec / 30) * 3) : 0;
       const penaltyPct = sigAwayCount === 0 ? 0 : Math.min(90, countPenalty + timePenalty);
 
-      // Végső rangsor-eredmény 0..100% skálán (1 tizedes pontossággal a tiszta sorrendhez)
-      const finalScore = Math.max(0, Math.round(qualityPct * (1 - penaltyPct / 100) * 10) / 10);
+      // Végső rangsor-eredmény 0..100 skálán (100 = 12/12 pálya, 100% minőség, 0 elhagyás)
+      const finalScore = Math.max(0, Math.round(weightedQuality * (1 - penaltyPct / 100) * 10) / 10);
 
       // Top 3 / 5-ös jogosultság: legalább 2 kész pálya + max 2 db >5 mp elhagyás + <60 mp távol
       const eligibleTop3 = completedCount >= 2 && sigAwayCount <= 2 && sigAwaySec < 60;
@@ -622,7 +629,7 @@
               <div>
                 <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
                 <div class="rank-rule">
-                  Nem a gyorsaság számít! Számítás: <b>60% Pontosság + 40% Modulonkénti pont-%</b> (befejezett pályák arányában) − <b>&gt;5 mp elhagyás büntetés</b>. Top 3-hoz min. 2 kész pálya kell; 10:10–10:20 szünet és 12/12 utáni kilépés <b>nem</b> számít.
+                  Számítás: <b>Minőség%</b> (60% Pontosság + 40% Modul-%) × <b>Haladás-szorzó</b> (55% → 100% a 12/12-ig) − <b>&gt;5 mp elhagyás büntetés</b>. A 10:10–10:20 szünet és a 12/12 utáni kilépés <b>nem</b> számít.
                 </div>
               </div>
               <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
