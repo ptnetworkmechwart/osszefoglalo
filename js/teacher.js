@@ -284,8 +284,9 @@
         }
       }
 
-      // Pont + pontosság kombinált alap (100% pontosságnál 1.0x, 50%-nál 0.75x, 0%-nál 0.5x)
-      const accFactor = 0.5 + 0.5 * (Math.max(0, Math.min(100, accuracyPct)) / 100);
+      // Erősebben súlyozott pontosság (100%: 1.0x, 90%: 0.88x, 80%: 0.76x, 60%: 0.55x, 50%: 0.45x)
+      const accNorm = Math.max(0, Math.min(100, accuracyPct)) / 100;
+      const accFactor = 0.15 + 0.85 * Math.pow(accNorm, 1.5);
       const baseScore = Math.round(rawXP * accFactor);
 
       // Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyások száma és ideje alapján
@@ -591,7 +592,7 @@
               <div>
                 <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
                 <div class="rank-rule">
-                  Számítás: Pont × (50% + 50% × Pontosság) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (10:10–10:20 szünet és 12/12 befejezés utáni kilépések <b>nem</b> számítanak).
+                  Számítás: Pont × Pontosság-szorzó (100%: 1,0× • 80%: 0,76× • 60%: 0,55× • 50%: 0,45×) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (10:10–10:20 szünet és 12/12 befejezés után <b>nem</b>).
                 </div>
               </div>
               <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
