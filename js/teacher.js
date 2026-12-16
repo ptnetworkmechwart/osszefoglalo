@@ -5,6 +5,8 @@
   const LOCK_STORAGE_KEY = "netquest_finished_lock_v1_" + ROOM;
   const BREAK_START_SEC = 10 * 3600 + 10 * 60; // 10:10:00
   const BREAK_END_SEC = 10 * 3600 + 20 * 60;   // 10:20:00
+  // Az egyes pályák kumulatív maximális pontjai (curriculum.js alapján, 0..12 pálya)
+  const CUMULATIVE_STAGE_MAX = [0, 289, 626, 905, 1308, 1578, 1863, 2092, 2285, 2604, 2935, 3300, 3815];
   const ico = (name, size = 15) => window.IOS_ICONS.svg(name, size);
 
   function nowSecOfDay() {
@@ -231,16 +233,20 @@
       this.tickTimer = setInterval(() => this.render(), 2000);
     },
 
-    // Csak az 5 mp feletti elhagyásokat számító élő rangsor-kalkulátor
+    // Sebességtől független, modulonkénti %-os és pontosság-alapú rangsor-kalkulátor
+    // (csak az >5 mp-es, 10:10–10:20 szüneten kívüli elhagyásokat bünteti)
     computeRankMetrics(data) {
       if (!data) {
         return {
           rawXP: 0,
           accuracyPct: 0,
-          baseScore: 0,
+          stagePct: 0,
+          qualityPct: 0,
+          completedCount: 0,
           sigAwayCount: 0,
           sigAwaySec: 0,
           minorAwayCount: 0,
+          breakIgnoredCount: 0,
           penaltyPct: 0,
           finalScore: 0,
           eligibleTop3: false
@@ -249,6 +255,7 @@
 
       const rawXP = data.totalXP || 0;
       const accuracyPct = data.accuracyPct || 0;
+      const completedCount = Math.max(0, Math.min(12, data.completedCount || 0));
       const logs = Array.isArray(data.awayLog) ? data.awayLog : [];
 
       let sigAwayCount = 0;
@@ -270,7 +277,7 @@
       }
 
       // Ha épp MOST van távol (és még nem végzett 12/12-vel!), csak a szüneten KÍVÜLI >5 mp számít
-      const isFinished = data._finishedLocked || (data.completedCount || 0) >= (data.totalStages || 12);
+      const isFinished = data._finishedLocked || completedCount >= (data.totalStages || 12);
       if (!isFinished && data.focusState === "away" && data.awaySince) {
         const startDate = new Date(data.awaySince);
         const startSec = startDate.getHours() * 3600 + startDate.getMinutes() * 60 + startDate.getSeconds();
@@ -284,12 +291,27 @@
         }
       }
 
-      // Erősebben súlyozott pontosság (100%: 1.0x, 90%: 0.88x, 80%: 0.76x, 60%: 0.55x, 50%: 0.45x)
-      const accNorm = Math.max(0, Math.min(100, accuracyPct)) / 100;
-      const accFactor = 0.15 + 0.85 * Math.pow(accNorm, 1.5);
-      const baseScore = Math.round(rawXP * accFactor);
+      // 1) Modulonkénti pont-teljesítmény % (NEM a nyers összpont, így a gyors végigpörgetés nem ad előnyt!)
+      // Ha pl. 5 pályát csinált meg, az 5 pálya elméleti maximumához viszonyítjuk a pontját.
+      const expectedMax = completedCount > 0 ? CUMULATIVE_STAGE_MAX[completedCount] : 0;
+      const stagePct = expectedMax > 0
+        ? Math.min(100, Math.round((rawXP / expectedMax) * 100))
+        : (rawXP > 0 ? Math.min(100, accuracyPct) : 0);
 
-      // Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyások száma és ideje alapján
+      // 2) Minőségi teljesítmény %: Pontosság (60%) + Modulonkénti pont % (40%)
+      // Ha a 12. vizsgapályát is megcsinálta, a vizsga % is beleszámít (50% pontosság + 25% modul% + 25% vizsga%)
+      let qualityPct = 0;
+      if (completedCount === 0 && rawXP === 0) {
+        qualityPct = 0;
+      } else if (data.examPct != null) {
+        qualityPct = Math.round(accuracyPct * 0.50 + stagePct * 0.25 + data.examPct * 0.25);
+      } else if (completedCount > 0) {
+        qualityPct = Math.round(accuracyPct * 0.60 + stagePct * 0.40);
+      } else {
+        qualityPct = accuracyPct;
+      }
+
+      // 3) Progresszív büntetés kizárólag az >5 mp-es (szüneten kívüli) elhagyásokra
       let countPenalty = 0;
       if (sigAwayCount === 1) countPenalty = 10;
       else if (sigAwayCount === 2) countPenalty = 22;
@@ -297,19 +319,21 @@
       else if (sigAwayCount === 4) countPenalty = 55;
       else if (sigAwayCount >= 5) countPenalty = Math.min(85, 55 + (sigAwayCount - 4) * 12);
 
-      // Időalapú plusz büntetés (minden 30 mp >5s távol töltött idő után +3%, max 20%)
       const timePenalty = sigAwayCount > 0 ? Math.min(20, Math.floor(sigAwaySec / 30) * 3) : 0;
       const penaltyPct = sigAwayCount === 0 ? 0 : Math.min(90, countPenalty + timePenalty);
 
-      const finalScore = Math.max(0, Math.round(baseScore * (1 - penaltyPct / 100)));
+      // Végső rangsor-eredmény 0..100% skálán (1 tizedes pontossággal a tiszta sorrendhez)
+      const finalScore = Math.max(0, Math.round(qualityPct * (1 - penaltyPct / 100) * 10) / 10);
 
-      // Top 3 / 5-ös jogosultság: max 2 db >5 mp elhagyás ÉS <60 mp összes >5 mp távol töltött idő ÉS >0 pont
-      const eligibleTop3 = rawXP > 0 && sigAwayCount <= 2 && sigAwaySec < 60;
+      // Top 3 / 5-ös jogosultság: legalább 2 kész pálya + max 2 db >5 mp elhagyás + <60 mp távol
+      const eligibleTop3 = completedCount >= 2 && sigAwayCount <= 2 && sigAwaySec < 60;
 
       return {
         rawXP,
         accuracyPct,
-        baseScore,
+        stagePct,
+        qualityPct,
+        completedCount,
         sigAwayCount,
         sigAwaySec,
         minorAwayCount,
@@ -390,8 +414,8 @@
 
     exportCsv() {
       const headers = [
-        "Helyezés", "Név", "Állapot", "Rangsor pont (büntetett)", "Top 3 jogosult",
-        "Elért pont", "Pontosság (%)", "Haladás (%)", "Kész pályák",
+        "Helyezés", "Név", "Állapot", "Rangsor eredmény (%)", "Top 3 jogosult",
+        "Modul-teljesítmény (%)", "Pontosság (%)", "Nyers pont", "Haladás (%)", "Kész pályák",
         "14. Modul pont", "15. Modul pont", "Dolgozat-szimulátor %", "Javasolt jegy",
         "Elhagyás (>5 mp) db", "Elhagyás (>5 mp) mp", "Büntetés (%)", "Összes elhagyás (<=5mp is)", "Aktuális pálya"
       ];
@@ -403,17 +427,18 @@
       }).sort((a, b) => {
         if (b.rm.finalScore !== a.rm.finalScore) return b.rm.finalScore - a.rm.finalScore;
         if (b.rm.accuracyPct !== a.rm.accuracyPct) return b.rm.accuracyPct - a.rm.accuracyPct;
+        if (b.rm.completedCount !== a.rm.completedCount) return b.rm.completedCount - a.rm.completedCount;
         return a.name.localeCompare(b.name, "hu");
       });
 
       const rows = enriched.map(({ name, info, rm }, idx) => {
         const d = info.data;
         if (!d) {
-          return ["—", name, "Nem lépett be", 0, "Nem", 0, 0, 0, "0/12", 0, 0, "", "", 0, 0, 0, 0, ""];
+          return ["—", name, "Nem lépett be", 0, "Nem", 0, 0, 0, 0, "0/12", 0, 0, "", "", 0, 0, 0, 0, ""];
         }
         return [
           idx + 1, name, info.badgeText, rm.finalScore, rm.eligibleTop3 ? "Igen" : "Kizárva",
-          d.totalXP || 0, d.accuracyPct || 0, d.progressPct || 0,
+          rm.stagePct, d.accuracyPct || 0, d.totalXP || 0, d.progressPct || 0,
           `${d.completedCount || 0}/${d.totalStages || 12}`,
           d.m14Points || 0, d.m15Points || 0,
           d.examPct != null ? d.examPct : "", d.examGrade != null ? d.examGrade : "",
@@ -510,10 +535,15 @@
         ? Math.round(joinedList.reduce((acc, s) => acc + (s.data.progressPct || 0), 0) / joinedList.length)
         : 0;
 
-      // Élő rangsor: pont + pontosság + >5 mp elhagyás-büntetés alapján
+      // Élő rangsor: NEM a gyorsaság számít, hanem a modulonkénti % + pontosság − >5 mp elhagyás-büntetés!
       const rankedJoined = joinedList.slice().sort((a, b) => {
+        // Akinek még 0 kész pályája van, kerüljön a legaljára
+        const aHas = a.rank.completedCount > 0 ? 1 : 0;
+        const bHas = b.rank.completedCount > 0 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
         if (b.rank.finalScore !== a.rank.finalScore) return b.rank.finalScore - a.rank.finalScore;
         if (b.rank.accuracyPct !== a.rank.accuracyPct) return b.rank.accuracyPct - a.rank.accuracyPct;
+        if (b.rank.completedCount !== a.rank.completedCount) return b.rank.completedCount - a.rank.completedCount;
         if (a.rank.sigAwayCount !== b.rank.sigAwayCount) return a.rank.sigAwayCount - b.rank.sigAwayCount;
         return a.name.localeCompare(b.name, "hu");
       });
@@ -592,23 +622,23 @@
               <div>
                 <h2>Élő Rangsor — Top 3 (5-ösre jogosultak)</h2>
                 <div class="rank-rule">
-                  Számítás: Pont × Pontosság-szorzó (100%: 1,0× • 80%: 0,76× • 60%: 0,55× • 50%: 0,45×) − Büntetés. Csak az <b>5 mp feletti</b> elhagyások számítanak (10:10–10:20 szünet és 12/12 befejezés után <b>nem</b>).
+                  Nem a gyorsaság számít! Számítás: <b>60% Pontosság + 40% Modulonkénti pont-%</b> (befejezett pályák arányában) − <b>&gt;5 mp elhagyás büntetés</b>. Top 3-hoz min. 2 kész pálya kell; 10:10–10:20 szünet és 12/12 utáni kilépés <b>nem</b> számít.
                 </div>
               </div>
               <button class="t-btn" id="toggleRankTableBtn">${this.showFullRanking ? "Táblázat elrejtése" : "Teljes rangsor mutatása"}</button>
             </div>
 
             ${cleanTop3.length === 0
-              ? `<div style="font-size:13px;color:var(--label-2);padding:8px 0">Még nincs ponttal rendelkező, tiszta munkával vezető diák.</div>`
+              ? `<div style="font-size:13px;color:var(--label-2);padding:8px 0">Még nincs legalább 2 kész pályával és tiszta munkával vezető diák.</div>`
               : `<div class="podium-grid">
                   ${cleanTop3.map((s, i) => `
                     <div class="podium-card place-${i + 1}">
                       <div class="podium-num">${i + 1}</div>
                       <div class="podium-info">
                         <div class="podium-name">${esc(s.name)}</div>
-                        <div class="podium-meta">${s.rank.rawXP} pont • ${s.rank.accuracyPct}% • ${s.rank.sigAwayCount === 0 ? "0 elhagyás" : `${s.rank.sigAwayCount}x (>5mp, -${s.rank.penaltyPct}%)`}</div>
+                        <div class="podium-meta">${s.rank.completedCount}/12 pálya • Pontosság: ${s.rank.accuracyPct}% • Modul: ${s.rank.stagePct}% • ${s.rank.sigAwayCount === 0 ? "0 elhagyás" : `${s.rank.sigAwayCount}x (-${s.rank.penaltyPct}%)`}</div>
                       </div>
-                      <div class="podium-score">${s.rank.finalScore}</div>
+                      <div class="podium-score">${s.rank.finalScore}%</div>
                     </div>`).join("")}
                 </div>`}
 
@@ -619,11 +649,12 @@
                     <tr>
                       <th>#</th>
                       <th>Diák</th>
-                      <th>Elért pont</th>
+                      <th>Kész</th>
+                      <th>Modul %</th>
                       <th>Pontosság</th>
                       <th>&gt;5 mp elhagyás</th>
                       <th>Büntetés</th>
-                      <th>Rangsor pont</th>
+                      <th>Eredmény %</th>
                       <th>Státusz</th>
                     </tr>
                   </thead>
@@ -633,27 +664,30 @@
                       const isTop = top3Names.has(s.name);
                       const statusHtml = isTop
                         ? `<span class="pen-tag pen-clean">Top 3 jogosult</span>`
-                        : !r.eligibleTop3 && (r.sigAwayCount >= 3 || r.sigAwaySec >= 60)
+                        : (r.sigAwayCount >= 3 || r.sigAwaySec >= 60)
                           ? `<span class="pen-tag pen-dq">Kizárva Top 3-ból</span>`
-                          : r.sigAwayCount > 0
-                            ? `<span class="pen-tag pen-warn">Büntetett (-${r.penaltyPct}%)</span>`
-                            : `<span class="pen-tag pen-clean">Tiszta</span>`;
+                          : r.completedCount < 2
+                            ? `<span class="pen-tag pen-warn">Min. 2 pálya kell</span>`
+                            : r.sigAwayCount > 0
+                              ? `<span class="pen-tag pen-warn">Büntetett (-${r.penaltyPct}%)</span>`
+                              : `<span class="pen-tag pen-clean">Tiszta</span>`;
                       return `
-                        <tr class="${isTop ? "is-top3" : (!r.eligibleTop3 && r.sigAwayCount >= 3) ? "is-penalized" : ""}">
+                        <tr class="${isTop ? "is-top3" : (r.sigAwayCount >= 3 || r.sigAwaySec >= 60) ? "is-penalized" : ""}">
                           <td><b>${idx + 1}.</b></td>
                           <td>
                             <div style="font-weight:600">${esc(s.name)}</div>
-                            <div style="font-size:11px;color:var(--label-2)">${esc(s.data.currentStage || "Áttekintés")}</div>
+                            <div style="font-size:11px;color:var(--label-2)">${r.rawXP} pont • ${esc(s.data.currentStage || "Áttekintés")}</div>
                           </td>
-                          <td>${r.rawXP}</td>
-                          <td>${r.accuracyPct}%</td>
+                          <td>${r.completedCount}/12</td>
+                          <td><b>${r.stagePct}%</b></td>
+                          <td><b>${r.accuracyPct}%</b></td>
                           <td style="color:${r.sigAwayCount > 0 ? "var(--red)" : "#1E7B34"};font-weight:${r.sigAwayCount > 0 ? "600" : "500"}">
                             <button class="away-stat ${r.sigAwayCount > 0 ? "has-away" : ""}" data-log="${esc(s.name)}" style="padding:2px 6px">
                               ${r.sigAwayCount}x (${fmtDur(r.sigAwaySec)})
                             </button>
                           </td>
                           <td style="color:${r.penaltyPct > 0 ? "var(--red)" : "var(--label-2)"};font-weight:600">${r.penaltyPct > 0 ? `-${r.penaltyPct}%` : "0%"}</td>
-                          <td style="font-weight:700;font-size:14px;color:var(--label)">${r.finalScore}</td>
+                          <td style="font-weight:700;font-size:14.5px;color:var(--label)">${r.finalScore}%</td>
                           <td>${statusHtml}</td>
                         </tr>`;
                     }).join("")}
@@ -703,8 +737,8 @@
                   <div class="stu-pbar"><div class="stu-pfill" style="width:${prog}%"></div></div>
 
                   <div class="stu-metrics">
-                    <div class="sm-box"><div class="sm-val">${r.finalScore}</div><div class="sm-lbl">Rangsor (${xp})</div></div>
-                    <div class="sm-box"><div class="sm-val">${done}/${tot}</div><div class="sm-lbl">Pálya (${prog}%)</div></div>
+                    <div class="sm-box"><div class="sm-val">${r.finalScore}%</div><div class="sm-lbl">Rangsor</div></div>
+                    <div class="sm-box"><div class="sm-val">${done}/${tot}</div><div class="sm-lbl">Modul: ${r.stagePct}%</div></div>
                     <div class="sm-box"><div class="sm-val">${acc}%</div><div class="sm-lbl">Pontosság</div></div>
                     <div class="sm-box"><div class="sm-val" style="color:var(--blue)">${examStr}</div><div class="sm-lbl">Vizsga</div></div>
                   </div>
