@@ -1,7 +1,7 @@
-// Hibrid valós idejű szinkronizáló és telefonos fókuszfigyelő motor
-// 1) MQTT over WSS (broker.emqx.io -> broker.hivemq.com failover) - Retained + LWT, zéró IP limit
-// 2) Automatikus HTTPS 443 fallback (ntfy.sh) ha az iskolai Wi-Fi blokkolná a 8084/8884 portokat
-// 3) BroadcastChannel + localStorage tükör (azonnali helyi teszteléshez is)
+// Hibrid valós idejű szinkronizáló és telefonos fókuszfigyelő motor (v3 - iskolai tűzfal-biztos)
+// Mindkét csatorna (MQTT WSS + HTTPS 443 ntfy.sh) párhuzamosan működik,
+// így akkor is látja a tanár az összes diákot, ha a tanári gép iskolai Wi-Fi-n (csak 443),
+// a diákok pedig mobilneten (4G/5G) vannak — és fordítva is!
 
 (function () {
   const DEFAULT_ROOM = "MECHWART-1415";
@@ -24,6 +24,10 @@
     return "ptmw_ossz_v2_" + room.toLowerCase().replace(/[^a-z0-9]/g, "");
   }
 
+  function ntfyCmdTopic(room) {
+    return "ptmw_ossz_v2_" + room.toLowerCase().replace(/[^a-z0-9]/g, "") + "_cmd";
+  }
+
   function topicPrefix(room) {
     return "ptnetworkmechwart/osszefoglalo/v2/" + room;
   }
@@ -41,9 +45,10 @@
 
       this.mqttClient = null;
       this.mqttConnected = false;
+      this.ntfyConnected = false;
       this.brokerIdx = 0;
-      this.useNtfyFallback = false;
       this.ntfyEventSource = null;
+      this.ntfyPollTimer = null;
       this.lastNtfySendAt = 0;
       this.bc = null;
       this.destroyed = false;
@@ -53,19 +58,22 @@
       this._initBroadcastChannel();
       this._connectMqtt();
 
-      // A tanári oldal párhuzamosan figyeli a port-443 ntfy csatornát is,
-      // hogy ha bármelyik diák szigorú tűzfal mögül esik vissza HTTPS-re, őt is lássa!
       if (this.role === "teacher") {
         this._connectNtfyTeacher();
       } else {
-        // Diáknál ha 5 mp-en belül nem épül fel az MQTT, automatikusan aktiváljuk a 443-as fallbacket
-        setTimeout(() => {
-          if (!this.mqttConnected && !this.destroyed) {
-            this.useNtfyFallback = true;
-            this.onStatusChange("fallback", "HTTPS 443 tartalék szinkron");
-            if (this.lastPayload) this._sendViaNtfy(this.lastPayload, true);
-          }
-        }, 5000);
+        this._connectNtfyStudentCmd();
+      }
+    }
+
+    _updateStatus() {
+      if (this.mqttConnected && this.ntfyConnected) {
+        this.onStatusChange("connected", "Élő szinkron aktív");
+      } else if (this.mqttConnected) {
+        this.onStatusChange("connected", "Élő szinkron aktív (MQTT)");
+      } else if (this.ntfyConnected) {
+        this.onStatusChange("connected", "Élő szinkron aktív (HTTPS 443)");
+      } else {
+        this.onStatusChange("reconnecting", "Csatlakozás...");
       }
     }
 
@@ -90,8 +98,7 @@
 
     _connectMqtt() {
       if (typeof window.mqtt === "undefined" || this.destroyed) {
-        this.useNtfyFallback = true;
-        this.onStatusChange("fallback", "HTTPS 443 szinkron");
+        this._updateStatus();
         return;
       }
 
@@ -102,12 +109,11 @@
       const connectOpts = {
         clientId,
         clean: true,
-        connectTimeout: 7000,
-        reconnectPeriod: 4000,
+        connectTimeout: 6000,
+        reconnectPeriod: 5000,
         keepalive: 25
       };
 
-      // Diák esetén LWT (Last Will): ha váratlanul lezárja a böngészőt/megszakad a net
       if (this.role === "student" && this.studentSlug) {
         connectOpts.will = {
           topic: `${prefix}/lwt/${this.studentSlug}`,
@@ -128,8 +134,7 @@
         client.on("connect", () => {
           if (this.destroyed) return;
           this.mqttConnected = true;
-          this.useNtfyFallback = false;
-          this.onStatusChange("connected", "Élő szinkron aktív");
+          this._updateStatus();
 
           if (this.role === "teacher") {
             client.subscribe(`${prefix}/s/+`);
@@ -147,11 +152,7 @@
         client.on("message", (topic, messageBuf) => {
           if (this.destroyed) return;
           let parsed = null;
-          try {
-            parsed = JSON.parse(messageBuf.toString());
-          } catch {
-            return;
-          }
+          try { parsed = JSON.parse(messageBuf.toString()); } catch { return; }
           if (!parsed) return;
 
           if (topic.includes("/s/")) {
@@ -167,40 +168,100 @@
 
         client.on("error", () => {
           this.mqttConnected = false;
+          this._updateStatus();
         });
 
         client.on("offline", () => {
           if (this.destroyed) return;
           this.mqttConnected = false;
           this.brokerIdx++;
-          this.useNtfyFallback = true;
-          this.onStatusChange("reconnecting", "Újracsatlakozás...");
+          this._updateStatus();
         });
       } catch {
-        this.useNtfyFallback = true;
-        this.onStatusChange("fallback", "HTTPS 443 szinkron");
+        this._updateStatus();
       }
+    }
+
+    _processNtfyLine(rawJson) {
+      try {
+        const outer = JSON.parse(rawJson);
+        if (!outer || outer.event !== "message" || !outer.message) return;
+        const inner = JSON.parse(outer.message);
+        if (!inner) return;
+        if (inner.kind === "student" && inner.payload && this.role === "teacher") {
+          this.onStudentUpdate(inner.payload);
+        } else if (inner.kind === "control" && inner.payload) {
+          this.onControlUpdate(inner.payload);
+        } else if (inner.kind === "nudge" && this.role === "student" && inner.slug === this.studentSlug) {
+          this._handleNudge(inner.payload);
+        }
+      } catch {}
+    }
+
+    _pollNtfyTeacherOnce(since = "4h") {
+      const topic = ntfyTopic(this.room);
+      fetch(`https://ntfy.sh/${topic}/json?poll=1&since=${since}`)
+        .then((r) => {
+          if (r.ok) {
+            this.ntfyConnected = true;
+            this._updateStatus();
+            return r.text();
+          }
+          return "";
+        })
+        .then((txt) => {
+          if (!txt || this.destroyed) return;
+          txt.split("\n").forEach((line) => {
+            if (line.trim()) this._processNtfyLine(line);
+          });
+        })
+        .catch(() => {});
     }
 
     _connectNtfyTeacher() {
       const topic = ntfyTopic(this.room);
-      const url = `https://ntfy.sh/${topic}/sse?since=12h`;
+      // 1) Azonnali poll az elmúlt 4 óra üzeneteire (akkor is működik, ha a proxy megállítja az SSE-t!)
+      this._pollNtfyTeacherOnce("4h");
+
+      // 2) Élő EventSource stream
       try {
-        const es = new EventSource(url);
+        const es = new EventSource(`https://ntfy.sh/${topic}/sse?since=10m`);
         this.ntfyEventSource = es;
+        es.onopen = () => {
+          if (this.destroyed) return;
+          this.ntfyConnected = true;
+          this._updateStatus();
+        };
         es.onmessage = (ev) => {
           if (this.destroyed) return;
-          try {
-            const outer = JSON.parse(ev.data);
-            if (outer && outer.event === "message" && outer.message) {
-              const inner = JSON.parse(outer.message);
-              if (inner && inner.kind === "student" && inner.payload) {
-                this.onStudentUpdate(inner.payload);
-              } else if (inner && inner.kind === "control" && inner.payload) {
-                this.onControlUpdate(inner.payload);
-              }
-            }
-          } catch {}
+          this.ntfyConnected = true;
+          this._processNtfyLine(ev.data);
+        };
+      } catch {}
+
+      // 3) Tartalék periodikus poll 12 mp-enként (ha iskolai proxy megszakítaná az SSE-t)
+      clearInterval(this.ntfyPollTimer);
+      this.ntfyPollTimer = setInterval(() => {
+        if (!this.destroyed && !document.hidden) {
+          this._pollNtfyTeacherOnce("2m");
+        }
+      }, 12000);
+    }
+
+    _connectNtfyStudentCmd() {
+      // Diák is figyelje a port-443 parancscsatornát tanári figyelmeztetésekhez és jegyzet-zároláshoz
+      const topic = ntfyCmdTopic(this.room);
+      try {
+        const es = new EventSource(`https://ntfy.sh/${topic}/sse?since=2m`);
+        this.ntfyEventSource = es;
+        es.onopen = () => {
+          if (this.destroyed) return;
+          this.ntfyConnected = true;
+          this._updateStatus();
+        };
+        es.onmessage = (ev) => {
+          if (this.destroyed) return;
+          this._processNtfyLine(ev.data);
         };
       } catch {}
     }
@@ -208,7 +269,6 @@
     _handleNudge(payload) {
       if (!payload || !payload.id) return;
       if (this.seenNudgeIds.has(payload.id)) return;
-      // Régi, 3 percnél idősebb üzenetet ne dobjunk fel újra
       if (payload.ts && Date.now() - payload.ts > 180000) return;
       this.seenNudgeIds.add(payload.id);
       this.onNudge(payload);
@@ -224,13 +284,13 @@
       };
       this.lastPayload = payload;
 
-      // 1) Helyi tükör (same-device teszt + offline mentés)
+      // 1) Helyi tükör
       try {
         if (this.bc) this.bc.postMessage({ kind: "student", payload });
         localStorage.setItem("netquest_mirror_" + this.room + "_" + this.studentSlug, JSON.stringify(payload));
       } catch {}
 
-      // 2) MQTT Retained üzenet (elsődleges, villámgyors, nincs 429 limit)
+      // 2) MQTT Retained üzenet (ha nyitva a port)
       if (this.mqttClient && this.mqttConnected) {
         try {
           const topic = `${topicPrefix(this.room)}/s/${this.studentSlug}`;
@@ -238,16 +298,14 @@
         } catch {}
       }
 
-      // 3) HTTPS 443 fallback (ntfy.sh) ha az MQTT nem elérhető, vagy sürgős kilépésnél
-      if (this.useNtfyFallback || (!this.mqttConnected && urgent)) {
-        this._sendViaNtfy(payload, urgent);
-      }
+      // 3) HTTPS 443 (ntfy.sh) — MINDIG küldjük (kíméletesen szabályozva),
+      // hogy ha a tanári gép tűzfal miatt csak 443-at lát, a mobilnetes diákok is megjelenjenek!
+      this._sendViaNtfy(payload, urgent);
     }
 
     _sendViaNtfy(payload, urgent) {
       const now = Date.now();
-      // Kíméljük a közös iskolai IP-t: sima frissítés min 18 mp, sürgős (elkalandozás/pont) min 4 mp
-      const minGap = urgent ? 4000 : 18000;
+      const minGap = urgent ? 3000 : 18000;
       if (now - this.lastNtfySendAt < minGap) return;
       this.lastNtfySendAt = now;
 
@@ -257,7 +315,14 @@
         if (urgent && navigator.sendBeacon) {
           navigator.sendBeacon(url, new Blob([body], { type: "text/plain" }));
         } else {
-          fetch(url, { method: "POST", body, keepalive: true }).catch(() => {});
+          fetch(url, { method: "POST", body, keepalive: true })
+            .then((r) => {
+              if (r.ok && !this.ntfyConnected) {
+                this.ntfyConnected = true;
+                this._updateStatus();
+              }
+            })
+            .catch(() => {});
         }
       } catch {}
     }
@@ -266,16 +331,22 @@
       const slug = window.RosterUtil.slug(studentName);
       const payload = {
         id: "n_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-        msg: message || "A tanár üzenete: Kérlek térj vissza a feladathoz és a dolgozatfelkészítővel foglalkozz!",
+        msg: message || "A tanár figyelmeztetést küldött: kérlek térj vissza a feladathoz.",
         ts: Date.now()
       };
       try {
         if (this.bc) this.bc.postMessage({ kind: "nudge", slug, payload });
       } catch {}
       if (this.mqttClient && this.mqttConnected) {
-        const topic = `${topicPrefix(this.room)}/cmd/nudge/${slug}`;
-        this.mqttClient.publish(topic, JSON.stringify(payload), { qos: 0, retain: false });
+        this.mqttClient.publish(`${topicPrefix(this.room)}/cmd/nudge/${slug}`, JSON.stringify(payload), { qos: 0, retain: false });
       }
+      // HTTPS 443 csatornán is küldjük!
+      try {
+        fetch(`https://ntfy.sh/${ntfyCmdTopic(this.room)}`, {
+          method: "POST",
+          body: JSON.stringify({ kind: "nudge", slug, payload })
+        }).catch(() => {});
+      } catch {}
     }
 
     sendTeacherControl(controlObj) {
@@ -285,12 +356,10 @@
         localStorage.setItem("netquest_control_" + this.room, JSON.stringify(payload));
       } catch {}
       if (this.mqttClient && this.mqttConnected) {
-        const topic = `${topicPrefix(this.room)}/cmd/control`;
-        this.mqttClient.publish(topic, JSON.stringify(payload), { qos: 0, retain: true });
+        this.mqttClient.publish(`${topicPrefix(this.room)}/cmd/control`, JSON.stringify(payload), { qos: 0, retain: true });
       }
-      // ntfy-n is elküldjük egyszer
       try {
-        fetch(`https://ntfy.sh/${ntfyTopic(this.room)}`, {
+        fetch(`https://ntfy.sh/${ntfyCmdTopic(this.room)}`, {
           method: "POST",
           body: JSON.stringify({ kind: "control", payload })
         }).catch(() => {});
@@ -303,7 +372,6 @@
         localStorage.removeItem("netquest_mirror_" + this.room + "_" + slug);
       } catch {}
       if (this.mqttClient && this.mqttConnected) {
-        // Üres retained payload törli a brokerből a korábbi rekordot
         this.mqttClient.publish(`${topicPrefix(this.room)}/s/${slug}`, "", { qos: 0, retain: true });
       }
     }
@@ -325,18 +393,18 @@
 
     destroy() {
       this.destroyed = true;
+      clearInterval(this.ntfyPollTimer);
       try { if (this.mqttClient) this.mqttClient.end(true); } catch {}
       try { if (this.ntfyEventSource) this.ntfyEventSource.close(); } catch {}
       try { if (this.bc) this.bc.close(); } catch {}
     }
   }
 
-  // Telefonos fókusz- és elkalandozás-figyelő
   class FocusMonitor {
     constructor(opts = {}) {
       this.onFocusChange = opts.onFocusChange || (() => {});
-      this.getStageLabel = opts.getStageLabel || (() => "Főmenü");
-      this.focusState = "active"; // 'active' | 'away' | 'blur' | 'idle'
+      this.getStageLabel = opts.getStageLabel || (() => "Áttekintés");
+      this.focusState = "active";
       this.awayCount = opts.initialAwayCount || 0;
       this.totalAwaySec = opts.initialTotalAwaySec || 0;
       this.awayLog = Array.isArray(opts.initialAwayLog) ? opts.initialAwayLog.slice(-15) : [];
@@ -380,16 +448,11 @@
       };
 
       this._bound.vis = () => {
-        if (document.hidden) {
-          markAway("Másik fülre vagy alkalmazásra váltott");
-        } else {
-          markReturn();
-        }
+        if (document.hidden) markAway("Másik fülre vagy alkalmazásra váltott");
+        else markReturn();
       };
 
-      this._bound.pagehide = () => {
-        markAway("Elhagyta az oldalt / bezárta az ablakot");
-      };
+      this._bound.pagehide = () => markAway("Elhagyta az oldalt / bezárta az ablakot");
 
       this._bound.blur = () => {
         clearTimeout(this.blurTimer);
@@ -398,14 +461,12 @@
             this.focusState = "blur";
             this.awaySince = Date.now();
             this.awayCount += 1;
-            this.onFocusChange(this.getSnapshot(), true, "Osztott képernyő / ablak fókusz elveszett", 0);
+            this.onFocusChange(this.getSnapshot(), true, "Ablak fókusz elveszett", 0);
           }
         }, 2000);
       };
 
-      this._bound.focus = () => {
-        if (!document.hidden) markReturn();
-      };
+      this._bound.focus = () => { if (!document.hidden) markReturn(); };
 
       this._bound.activity = () => {
         this.lastActivityAt = Date.now();

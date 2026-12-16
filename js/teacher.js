@@ -44,7 +44,7 @@
     sortBy: "away_first",
     soundAlert: true,
     cheatLocked: false,
-    resetEpoch: 1,
+    clearedBeforeTs: 0,
     tickTimer: null,
 
     init() {
@@ -55,7 +55,6 @@
         const savedCtrl = localStorage.getItem("netquest_control_" + ROOM);
         if (savedCtrl) {
           const c = JSON.parse(savedCtrl);
-          if (c.resetEpoch) this.resetEpoch = c.resetEpoch;
           if (typeof c.cheatLocked === "boolean") this.cheatLocked = c.cheatLocked;
         }
       } catch {}
@@ -103,7 +102,6 @@
         },
         onControlUpdate: (ctrl) => {
           if (!ctrl) return;
-          if (ctrl.resetEpoch && ctrl.resetEpoch > this.resetEpoch) this.resetEpoch = ctrl.resetEpoch;
           if (typeof ctrl.cheatLocked === "boolean") this.cheatLocked = ctrl.cheatLocked;
           this.render();
         },
@@ -121,7 +119,10 @@
             return;
           }
 
-          if ((payload.epoch || 1) < this.resetEpoch) return;
+          // Csak az elmúlt 3 óra üzeneteit és az aktuális munkamenetben történt nullázás utániakat mutatjuk
+          const msgTs = payload.lastSeen || Date.now();
+          const minTs = Math.max(Date.now() - 3 * 60 * 60 * 1000, this.clearedBeforeTs || 0);
+          if (msgTs < minTs) return;
 
           const prev = this.students.get(payload.name);
           if (prev && prev.lastSeen && payload.lastSeen && payload.lastSeen < prev.lastSeen) return;
@@ -135,8 +136,9 @@
         }
       });
 
+      const minLocalTs = Date.now() - 3 * 60 * 60 * 1000;
       this.sync.loadLocalMirror().forEach((p) => {
-        if (window.RosterUtil.isValidStudent(p.name) && (p.epoch || 1) >= this.resetEpoch) {
+        if (window.RosterUtil.isValidStudent(p.name) && (p.lastSeen || 0) >= minLocalTs) {
           this.students.set(p.name, p);
         }
       });
@@ -230,16 +232,16 @@
 
     resetAllStudents() {
       if (!confirm("Új órát indítasz és nullázod az összes diák eddigi pontját és elkalandozás-naplóját?")) return;
-      this.resetEpoch = Date.now();
+      this.clearedBeforeTs = Date.now();
       this.students.clear();
       window.STUDENT_ROSTER.forEach((n) => this.sync.clearStudentRetained(n));
-      this.sync.sendTeacherControl({ resetEpoch: this.resetEpoch, cheatLocked: this.cheatLocked });
+      this.sync.sendTeacherControl({ resetEpoch: this.clearedBeforeTs, cheatLocked: this.cheatLocked });
       this.render();
     },
 
     toggleCheatLock() {
       this.cheatLocked = !this.cheatLocked;
-      this.sync.sendTeacherControl({ resetEpoch: this.resetEpoch, cheatLocked: this.cheatLocked });
+      this.sync.sendTeacherControl({ cheatLocked: this.cheatLocked });
       this.render();
     },
 
